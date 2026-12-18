@@ -441,14 +441,19 @@ final class SessionController: ObservableObject {
         }
         let destination = folder.appendingPathComponent(object.filename)
         do {
+            let handle = object.handle
             let url = try await provider.download(object: object, to: destination) { [weak self] progress in
+                let mbps = progress.megabytesPerSecond
+                let received = progress.bytesReceived
+                let rate = progress.bytesPerSecond
+                let eta = progress.etaSeconds
                 Task { @MainActor in
-                    self?.liveMBps = progress.megabytesPerSecond
-                    self?.pushThroughput(progress.megabytesPerSecond)
-                    self?.updateTransfer(object.handle) { item in
-                        item.bytesReceived = progress.bytesReceived
-                        item.bytesPerSecond = progress.bytesPerSecond
-                        item.etaSeconds = progress.etaSeconds
+                    self?.liveMBps = mbps
+                    self?.pushThroughput(mbps)
+                    self?.updateTransfer(handle) { item in
+                        item.bytesReceived = received
+                        item.bytesPerSecond = rate
+                        item.etaSeconds = eta
                         item.state = .running
                     }
                 }

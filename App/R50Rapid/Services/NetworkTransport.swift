@@ -32,33 +32,37 @@ final class NWConnectionTransport: PTPByteTransport, @unchecked Sendable {
     }
 
     func send(_ data: Data) async throws {
+        let connection = self.connection
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let gate = OnceContinuation(continuation)
             connection.send(content: data, completion: .contentProcessed { error in
                 if let error {
-                    continuation.resume(throwing: error)
+                    gate.resume(with: .failure(error))
                 } else {
-                    continuation.resume()
+                    gate.resume(with: .success(()))
                 }
             })
         }
     }
 
     func receive(maxLength: Int) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
+        let connection = self.connection
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+            let gate = OnceContinuation(continuation)
             connection.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { content, _, isComplete, error in
                 if let error {
-                    continuation.resume(throwing: error)
+                    gate.resume(with: .failure(error))
                     return
                 }
                 if let content, !content.isEmpty {
-                    continuation.resume(returning: content)
+                    gate.resume(with: .success(content))
                     return
                 }
                 if isComplete {
-                    continuation.resume(throwing: R50Error.notConnected)
+                    gate.resume(with: .failure(R50Error.notConnected))
                     return
                 }
-                continuation.resume(returning: Data())
+                gate.resume(with: .success(Data()))
             }
         }
     }
@@ -68,17 +72,11 @@ final class NWConnectionTransport: PTPByteTransport, @unchecked Sendable {
     }
 
     private func connectOnce(timeout: TimeInterval) async throws {
+        let connection = self.connection
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let lock = SyncLock()
-            var resumed = false
-            func finish(_ result: Result<Void, Error>) {
-                let shouldResume: Bool = lock.withLock {
-                    if resumed { return false }
-                    resumed = true
-                    return true
-                }
-                guard shouldResume else { return }
-                continuation.resume(with: result)
+            let gate = OnceContinuation(continuation)
+            @Sendable func finish(_ result: Result<Void, Error>) {
+                gate.resume(with: result)
             }
             connection.stateUpdateHandler = { state in
                 switch state {
@@ -114,11 +112,50 @@ final class NWConnectionTransport: PTPByteTransport, @unchecked Sendable {
     }
 }
 
+/// Resumes a continuation at most once. The flag lives on this box so `@Sendable`
+/// network callbacks never capture a mutable local `var`.
+private final class OnceContinuation<Success>: @unchecked Sendable {
+    private let lock = SyncLock()
+    private var continuation: CheckedContinuation<Success, Error>?
+
+    init(_ continuation: CheckedContinuation<Success, Error>) {
+        self.continuation = continuation
+    }
+
+    func resume(with result: Result<Success, Error>) {
+        let pending: CheckedContinuation<Success, Error>? = lock.withLock {
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        pending?.resume(with: result)
+    }
+}
+
+private final class OnceValue<Success>: @unchecked Sendable {
+    private let lock = SyncLock()
+    private var continuation: CheckedContinuation<Success, Never>?
+
+    init(_ continuation: CheckedContinuation<Success, Never>) {
+        self.continuation = continuation
+    }
+
+    func resume(returning value: Success) {
+        let pending: CheckedContinuation<Success, Never>? = lock.withLock {
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        pending?.resume(returning: value)
+    }
+}
+
 enum SSDPDiscovery {
     static func search(timeout: TimeInterval = 2.0) async -> [SSDPDiscoveryResult] {
         await withCheckedContinuation { continuation in
+            let gate = OnceValue(continuation)
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: searchBlocking(timeout: timeout))
+                gate.resume(returning: searchBlocking(timeout: timeout))
             }
         }
     }

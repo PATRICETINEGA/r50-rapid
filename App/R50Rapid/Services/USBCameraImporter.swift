@@ -105,24 +105,31 @@ final class USBCameraImporter: NSObject, ObservableObject {
     }
 
     private func download(_ file: ICCameraFile, from camera: ICCameraDevice) async throws -> URL {
+        let displayName = file.name ?? "capture.bin"
         try await withCheckedThrowingContinuation { continuation in
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("r50-usb", isDirectory: true)
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let options: [ICDownloadOption: Any] = [
                 .downloadsDirectoryURL: folder,
                 .overwrite: NSNumber(value: true),
-                .saveAsFilename: file.name ?? "capture.bin"
+                .saveAsFilename: displayName
             ]
-            USBDownloadDelegate.shared.continuation = continuation
-            USBDownloadDelegate.shared.folder = folder
-            USBDownloadDelegate.shared.filename = file.name ?? "capture.bin"
-            USBDownloadDelegate.shared.onProgress = { [weak self] downloaded, total in
+            let progress: @Sendable (Int64, Int64) -> Void = { [weak self] downloaded, total in
+                let received = downloaded
+                let expected = total
+                let name = displayName
                 Task { @MainActor in
-                    guard let self, total > 0 else { return }
-                    self.progressFraction = Double(downloaded) / Double(total)
-                    self.progressText = String(format: "Importing %@  %.1f / %.1f MB", file.name ?? "file", Double(downloaded) / 1_048_576, Double(total) / 1_048_576)
+                    guard let self, expected > 0 else { return }
+                    self.progressFraction = Double(received) / Double(expected)
+                    self.progressText = String(format: "Importing %@  %.1f / %.1f MB", name, Double(received) / 1_048_576, Double(expected) / 1_048_576)
                 }
             }
+            USBDownloadDelegate.shared.prepare(
+                continuation: continuation,
+                folder: folder,
+                filename: displayName,
+                onProgress: progress
+            )
             camera.requestDownloadFile(
                 file,
                 options: options,
@@ -141,27 +148,46 @@ struct USBMediaItem: Identifiable {
     var file: ICCameraFile
 }
 
-final class USBDownloadDelegate: NSObject, ICCameraDeviceDownloadDelegate {
+final class USBDownloadDelegate: NSObject, ICCameraDeviceDownloadDelegate, @unchecked Sendable {
     static let shared = USBDownloadDelegate()
-    var continuation: CheckedContinuation<URL, Error>?
-    var folder: URL?
-    var filename: String = "capture.bin"
-    var onProgress: ((Int64, Int64) -> Void)?
+    private let lock = SyncLock()
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var folder: URL?
+    private var filename: String = "capture.bin"
+    private var onProgress: (@Sendable (Int64, Int64) -> Void)?
+
+    func prepare(
+        continuation: CheckedContinuation<URL, Error>,
+        folder: URL,
+        filename: String,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
+    ) {
+        lock.withLock {
+            self.continuation = continuation
+            self.folder = folder
+            self.filename = filename
+            self.onProgress = onProgress
+        }
+    }
 
     func didReceiveDownloadProgress(for file: ICCameraFile, downloadedBytes: Int64, maxBytes: Int64) {
-        onProgress?(downloadedBytes, maxBytes)
+        let callback = lock.withLock { onProgress }
+        callback?(downloadedBytes, maxBytes)
     }
 
     @objc func didDownloadFile(_ file: ICCameraFile, error: Error?, options: [String: Any], contextInfo: UnsafeMutableRawPointer?) {
-        if let error {
-            continuation?.resume(throwing: error)
+        let snapshot: (CheckedContinuation<URL, Error>?, URL?, String) = lock.withLock {
+            let pending = continuation
             continuation = nil
+            return (pending, folder, filename)
+        }
+        if let error {
+            snapshot.0?.resume(throwing: error)
             return
         }
-        let savedName = (options[ICDownloadOption.savedFilename.rawValue] as? String) ?? filename
-        let directory = (options[ICDownloadOption.downloadsDirectoryURL.rawValue] as? URL) ?? folder ?? FileManager.default.temporaryDirectory
-        continuation?.resume(returning: directory.appendingPathComponent(savedName))
-        continuation = nil
+        let savedName = (options[ICDownloadOption.savedFilename.rawValue] as? String) ?? snapshot.2
+        let directory = (options[ICDownloadOption.downloadsDirectoryURL.rawValue] as? URL) ?? snapshot.1 ?? FileManager.default.temporaryDirectory
+        snapshot.0?.resume(returning: directory.appendingPathComponent(savedName))
     }
 }
 

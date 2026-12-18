@@ -98,6 +98,19 @@ enum PhotosSaver {
     }
 }
 
+private final class PlaceholderBox: @unchecked Sendable {
+    private let lock = SyncLock()
+    private var value: PHObjectPlaceholder?
+
+    func store(_ placeholder: PHObjectPlaceholder?) {
+        lock.withLock { value = placeholder }
+    }
+
+    func current() -> PHObjectPlaceholder? {
+        lock.withLock { value }
+    }
+}
+
 actor AlbumCoordinator {
     static let shared = AlbumCoordinator()
     private var cached: [String: String] = [:]
@@ -130,12 +143,12 @@ actor AlbumCoordinator {
     }
 
     private static func createAlbum(named name: String) async throws -> PHAssetCollection {
-        var placeholder: PHObjectPlaceholder?
+        let placeholder = PlaceholderBox()
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: name)
-            placeholder = request.placeholderForCreatedAssetCollection
+            placeholder.store(request.placeholderForCreatedAssetCollection)
         }
-        if let identifier = placeholder?.localIdentifier, let album = fetch(identifier: identifier) {
+        if let identifier = placeholder.current()?.localIdentifier, let album = fetch(identifier: identifier) {
             return album
         }
         if let existing = fetch(named: name) {
