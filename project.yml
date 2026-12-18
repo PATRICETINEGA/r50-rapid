@@ -1,0 +1,55 @@
+name: R50Rapid
+options:
+  bundleIdPrefix: com.r50rapid
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  xcodeVersion: "15.0"
+packages:
+  R50Core:
+    path: Packages/R50Core
+settings:
+  base:
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1"
+    ENABLE_BITCODE: NO
+targets:
+  R50Rapid:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: App/R50Rapid
+        excludes:
+          - Info.plist
+    dependencies:
+      - package: R50Core
+        product: R50Core
+      - sdk: Photos.framework
+      - sdk: ImageCaptureCore.framework
+      - sdk: Network.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.r50rapid.app
+        PRODUCT_NAME: R50Rapid
+        INFOPLIST_FILE: App/R50Rapid/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    info:
+      path: App/R50Rapid/Info.plist
+      properties:
+        CFBundleDisplayName: R50 Rapid
+        UILaunchScreen: {}
+        NSLocalNetworkUsageDescription: R50 Rapid finds your Canon EOS R50 on the camera hotspot or home Wi-Fi and transfers photos and videos over PTP/IP.
+        NSBonjourServices:
+          - _ptp._tcp
+          - _http._tcp
+        NSPhotoLibraryUsageDescription: R50 Rapid saves original Canon R50 photos and videos into a Photos album so apps like CapCut can open them immediately.
+        NSPhotoLibraryAddUsageDescription: R50 Rapid adds original JPEG, CR3, and MP4 files to your Canon R50 album with no recompression.

@@ -1,0 +1,21 @@
+# Xcode / XcodeGen
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+build/
+*.ipa
+Payload/
+*.xcresult
+
+# SwiftPM
+.build/
+.swiftpm/
+Packages/R50Core/.build/
+
+# macOS
+.DS_Store
+
+# Local
+*.part
+*.part.json
