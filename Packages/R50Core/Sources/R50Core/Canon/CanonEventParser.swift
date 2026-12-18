@@ -17,7 +17,8 @@ public struct CanonCameraEvent: Equatable {
              CanonEventCode.objectAddedEx64.rawValue,
              CanonEventCode.requestObjectTransfer.rawValue,
              CanonEventCode.requestObjectTransferDT.rawValue,
-             CanonEventCode.requestObjectTransfer64.rawValue:
+             CanonEventCode.requestObjectTransfer64.rawValue,
+             PTPEventCode.objectAdded.rawValue:
             return objectHandle != nil
         default:
             return false
@@ -27,6 +28,7 @@ public struct CanonCameraEvent: Equatable {
 
 public enum CanonEventParser {
     public static func parse(_ data: Data) -> [CanonCameraEvent] {
+        guard !data.isEmpty else { return [] }
         var events: [CanonCameraEvent] = []
         var offset = 0
         while offset + 8 <= data.count {
@@ -37,10 +39,14 @@ public enum CanonEventParser {
                 break
             }
             if size < 8 {
-                break
+                // Skip a corrupt length rather than aborting the rest of the payload.
+                offset += 4
+                continue
             }
             let end = offset + Int(size)
-            guard end <= data.count else { break }
+            if end > data.count {
+                break
+            }
             let record = data.subdata(in: offset..<end)
             events.append(parseRecord(code: code, record: record))
             offset = end
@@ -177,7 +183,7 @@ public enum CanonEventParser {
             } else if record.count > 0x1C {
                 event.filename = ByteCodec.asciiCString(record, offset: 0x1C)
             }
-        case CanonEventCode.objectRemoved.rawValue:
+        case CanonEventCode.objectRemoved.rawValue, PTPEventCode.objectAdded.rawValue, PTPEventCode.objectRemoved.rawValue:
             event.objectHandle = ByteCodec.u32(record, 8)
         default:
             if record.count >= 12 {

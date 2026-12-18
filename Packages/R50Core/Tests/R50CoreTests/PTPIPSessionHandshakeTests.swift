@@ -12,9 +12,11 @@ final class PTPIPSessionHandshakeTests: XCTestCase {
         }
 
         try await session.connect(guid: Data(repeating: 0x42, count: 16), friendlyName: R50Defaults.clientName)
-        XCTAssertEqual(session.connectionNumber, 1)
-        XCTAssertEqual(session.cameraName, "EOS R50")
-        session.close()
+        let connectionNumber = await session.connectionNumber
+        let cameraName = await session.cameraName
+        XCTAssertEqual(connectionNumber, 1)
+        XCTAssertEqual(cameraName, "EOS R50")
+        await session.close()
         cameraTask.cancel()
     }
 

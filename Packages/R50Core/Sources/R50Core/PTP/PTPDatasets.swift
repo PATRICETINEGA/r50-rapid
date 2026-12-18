@@ -106,7 +106,7 @@ public struct PTPObjectInfo: Equatable {
         let modificationDate = ByteCodec.decodePTPString(data, offset: offset) ?? ("", offset)
         offset = modificationDate.1
         let keywords = ByteCodec.decodePTPString(data, offset: offset) ?? ("", offset)
-        return PTPObjectInfo(
+        return make(
             storageID: storageID,
             objectFormat: objectFormat,
             protectionStatus: protectionStatus,
@@ -126,6 +126,107 @@ public struct PTPObjectInfo: Equatable {
             captureDate: captureDate.0,
             modificationDate: modificationDate.0,
             keywords: keywords.0
+        )
+    }
+
+    /// Canon `GetObjectInfo64` widens the compressed-size field to 8 bytes so 4K clips over 4 GB stay exact.
+    public static func parse64(_ data: Data) throws -> (info: PTPObjectInfo, size: UInt64) {
+        guard data.count >= 56 else {
+            let info = try parse(data)
+            return (info, UInt64(info.compressedSize))
+        }
+        guard
+            let storageID = ByteCodec.u32(data, 0),
+            let objectFormat = ByteCodec.u16(data, 4),
+            let protectionStatus = ByteCodec.u16(data, 6),
+            let compressedSize = ByteCodec.u64(data, 8),
+            let thumbFormat = ByteCodec.u16(data, 16),
+            let thumbCompressedSize = ByteCodec.u32(data, 18),
+            let thumbPixWidth = ByteCodec.u32(data, 22),
+            let thumbPixHeight = ByteCodec.u32(data, 26),
+            let imagePixWidth = ByteCodec.u32(data, 30),
+            let imagePixHeight = ByteCodec.u32(data, 34),
+            let imageBitDepth = ByteCodec.u32(data, 38),
+            let parentObject = ByteCodec.u32(data, 42),
+            let associationType = ByteCodec.u16(data, 46),
+            let associationDesc = ByteCodec.u32(data, 48),
+            let sequenceNumber = ByteCodec.u32(data, 52)
+        else {
+            throw R50Error.invalidPacket("ObjectInfo64 fields missing")
+        }
+        var offset = 56
+        let filename = ByteCodec.decodePTPString(data, offset: offset) ?? ("", offset)
+        offset = filename.1
+        let captureDate = ByteCodec.decodePTPString(data, offset: offset) ?? ("", offset)
+        offset = captureDate.1
+        let modificationDate = ByteCodec.decodePTPString(data, offset: offset) ?? ("", offset)
+        offset = modificationDate.1
+        let keywords = ByteCodec.decodePTPString(data, offset: offset) ?? ("", offset)
+        let info = make(
+            storageID: storageID,
+            objectFormat: objectFormat,
+            protectionStatus: protectionStatus,
+            compressedSize: compressedSize > UInt64(UInt32.max) ? UInt32.max : UInt32(compressedSize),
+            thumbFormat: thumbFormat,
+            thumbCompressedSize: thumbCompressedSize,
+            thumbPixWidth: thumbPixWidth,
+            thumbPixHeight: thumbPixHeight,
+            imagePixWidth: imagePixWidth,
+            imagePixHeight: imagePixHeight,
+            imageBitDepth: imageBitDepth,
+            parentObject: parentObject,
+            associationType: associationType,
+            associationDesc: associationDesc,
+            sequenceNumber: sequenceNumber,
+            filename: filename.0,
+            captureDate: captureDate.0,
+            modificationDate: modificationDate.0,
+            keywords: keywords.0
+        )
+        return (info, compressedSize)
+    }
+
+    private static func make(
+        storageID: UInt32,
+        objectFormat: UInt16,
+        protectionStatus: UInt16,
+        compressedSize: UInt32,
+        thumbFormat: UInt16,
+        thumbCompressedSize: UInt32,
+        thumbPixWidth: UInt32,
+        thumbPixHeight: UInt32,
+        imagePixWidth: UInt32,
+        imagePixHeight: UInt32,
+        imageBitDepth: UInt32,
+        parentObject: UInt32,
+        associationType: UInt16,
+        associationDesc: UInt32,
+        sequenceNumber: UInt32,
+        filename: String,
+        captureDate: String,
+        modificationDate: String,
+        keywords: String
+    ) -> PTPObjectInfo {
+        PTPObjectInfo(
+            storageID: storageID,
+            objectFormat: objectFormat,
+            protectionStatus: protectionStatus,
+            compressedSize: compressedSize,
+            thumbFormat: thumbFormat,
+            thumbCompressedSize: thumbCompressedSize,
+            thumbPixWidth: thumbPixWidth,
+            thumbPixHeight: thumbPixHeight,
+            imagePixWidth: imagePixWidth,
+            imagePixHeight: imagePixHeight,
+            imageBitDepth: imageBitDepth,
+            parentObject: parentObject,
+            associationType: associationType,
+            associationDesc: associationDesc,
+            sequenceNumber: sequenceNumber,
+            filename: filename,
+            captureDate: captureDate,
+            modificationDate: modificationDate,
+            keywords: keywords
         )
     }
 

@@ -73,6 +73,11 @@ public enum PTPObjectFormat: UInt16 {
     case quickTime = 0x300D
 }
 
+public enum PTPEventCode: UInt32 {
+    case objectAdded = 0x4002
+    case objectRemoved = 0x4003
+}
+
 public enum CanonEventCode: UInt32 {
     case empty = 0x0000
     case requestGetEvent = 0xC101
@@ -111,4 +116,6 @@ public enum R50Defaults {
     public static let defaultChunkSize: UInt32 = 1_048_576
     public static let ssdpAddress = "239.255.255.250"
     public static let ssdpPort: UInt16 = 1900
+    public static let unknownDataLength: UInt64 = 0xFFFF_FFFF_FFFF_FFFF
+    public static let commandTimeout: TimeInterval = 20
 }

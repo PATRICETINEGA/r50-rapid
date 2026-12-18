@@ -5,9 +5,8 @@ public final class DemoCameraProvider: CameraProvider, PartialObjectSource {
     public let displayName = "Demo R50"
     public var shotInterval: TimeInterval
     public var simulatedBytesPerSecond: Double
-    public var dropAfterBytes: UInt64?
 
-    private let lock = NSLock()
+    private let lock = SyncLock()
     private var objects: [CameraObject] = []
     private var files: [UInt32: Data] = [:]
     private var nextHandle: UInt32 = 100
@@ -16,7 +15,13 @@ public final class DemoCameraProvider: CameraProvider, PartialObjectSource {
     private var engine = TransferEngine(chunkSize: 64 * 1024)
     private var pendingEvents: [CameraObject] = []
     private var shotCounter = 1
+    private var storedDropAfterBytes: UInt64?
     public var onNewObject: ((CameraObject) -> Void)?
+
+    public var dropAfterBytes: UInt64? {
+        get { lock.withLock { storedDropAfterBytes } }
+        set { lock.withLock { storedDropAfterBytes = newValue } }
+    }
 
     public init(
         shotInterval: TimeInterval = 4,
@@ -32,34 +37,26 @@ public final class DemoCameraProvider: CameraProvider, PartialObjectSource {
 
     public func connect() async throws {
         try await Task.sleep(nanoseconds: 350_000_000)
-        lock.lock()
-        connected = true
-        lock.unlock()
+        lock.withLock { connected = true }
         startShotLoop()
     }
 
     public func disconnect() async {
         shotTask?.cancel()
         shotTask = nil
-        lock.lock()
-        connected = false
-        lock.unlock()
+        lock.withLock { connected = false }
         engine.cancel()
     }
 
     public func listObjects() async throws -> [CameraObject] {
         try ensureConnected()
-        lock.lock()
-        let snapshot = objects
-        lock.unlock()
+        let snapshot = lock.withLock { objects }
         return snapshot.sorted { ($0.capturedAt ?? .distantPast) > ($1.capturedAt ?? .distantPast) }
     }
 
     public func thumbnail(for object: CameraObject) async throws -> Data {
         try ensureConnected()
-        lock.lock()
-        let file = files[object.handle]
-        lock.unlock()
+        let file = lock.withLock { files[object.handle] }
         guard let file else { throw R50Error.io("Demo object missing") }
         if object.kind == .raw, let preview = CR3PreviewExtractor.extract(from: file, preferPreview: false) {
             return preview.jpeg
@@ -72,9 +69,7 @@ public final class DemoCameraProvider: CameraProvider, PartialObjectSource {
 
     public func previewJPEG(for object: CameraObject) async throws -> Data? {
         try ensureConnected()
-        lock.lock()
-        let file = files[object.handle]
-        lock.unlock()
+        let file = lock.withLock { files[object.handle] }
         guard let file else { return nil }
         if object.kind == .raw {
             return CR3PreviewExtractor.extract(from: file, preferPreview: true)?.jpeg
@@ -108,23 +103,18 @@ public final class DemoCameraProvider: CameraProvider, PartialObjectSource {
 
     public func pollNewObjects() async throws -> [CameraObject] {
         try ensureConnected()
-        lock.lock()
-        let events = pendingEvents
-        pendingEvents.removeAll()
-        lock.unlock()
-        return events
+        return lock.withLock {
+            let events = pendingEvents
+            pendingEvents.removeAll()
+            return events
+        }
     }
 
     public func readPartial(handle: UInt32, offset: UInt64, maxBytes: UInt32) async throws -> Data {
-        lock.lock()
-        let file = files[handle]
-        let dropAfter = dropAfterBytes
-        lock.unlock()
-        guard let file else { throw R50Error.io("Demo object missing") }
-        if let dropAfter, offset >= dropAfter {
-            lock.lock()
-            dropAfterBytes = nil
-            lock.unlock()
+        let snapshot: (Data?, UInt64?) = lock.withLock { (files[handle], storedDropAfterBytes) }
+        guard let file = snapshot.0 else { throw R50Error.io("Demo object missing") }
+        if let dropAfter = snapshot.1, offset >= dropAfter {
+            lock.withLock { storedDropAfterBytes = nil }
             throw R50Error.io("Simulated Wi-Fi drop")
         }
         let start = Int(offset)
@@ -141,32 +131,33 @@ public final class DemoCameraProvider: CameraProvider, PartialObjectSource {
     /// Immediately inject a newly captured shot (used by tests).
     @discardableResult
     public func captureShot(kind: MediaKind = .jpeg, rating: Int = 0) -> CameraObject {
-        lock.lock()
-        let handle = nextHandle
-        nextHandle += 1
-        let index = shotCounter
-        shotCounter += 1
-        lock.unlock()
+        let ids: (UInt32, Int) = lock.withLock {
+            let handle = nextHandle
+            nextHandle += 1
+            let index = shotCounter
+            shotCounter += 1
+            return (handle, index)
+        }
 
         let filename: String
         let format: UInt16
         let data: Data
         switch kind {
         case .raw:
-            filename = String(format: "IMG_%04d.CR3", index)
+            filename = String(format: "IMG_%04d.CR3", ids.1)
             format = PTPObjectFormat.canonCR3.rawValue
             data = SampleMedia.cr3(named: filename)
         case .video:
-            filename = String(format: "MVI_%04d.MP4", index)
+            filename = String(format: "MVI_%04d.MP4", ids.1)
             format = PTPObjectFormat.mp4.rawValue
             data = SampleMedia.mp4(named: filename)
         default:
-            filename = String(format: "IMG_%04d.JPG", index)
+            filename = String(format: "IMG_%04d.JPG", ids.1)
             format = PTPObjectFormat.exifJPEG.rawValue
             data = SampleMedia.jpeg(named: filename)
         }
         let object = CameraObject(
-            handle: handle,
+            handle: ids.0,
             filename: filename,
             kind: kind == .other ? .jpeg : kind,
             formatCode: format,
@@ -177,11 +168,11 @@ public final class DemoCameraProvider: CameraProvider, PartialObjectSource {
             pixelHeight: kind == .video ? 2160 : 4000,
             isFourK: kind == .video
         )
-        lock.lock()
-        objects.insert(object, at: 0)
-        files[handle] = data
-        pendingEvents.append(object)
-        lock.unlock()
+        lock.withLock {
+            objects.insert(object, at: 0)
+            files[ids.0] = data
+            pendingEvents.append(object)
+        }
         onNewObject?(object)
         return object
     }
@@ -191,9 +182,7 @@ public final class DemoCameraProvider: CameraProvider, PartialObjectSource {
         _ = captureShot(kind: .raw, rating: 3)
         _ = captureShot(kind: .video, rating: 0)
         _ = captureShot(kind: .jpeg, rating: 5)
-        lock.lock()
-        pendingEvents.removeAll()
-        lock.unlock()
+        lock.withLock { pendingEvents.removeAll() }
     }
 
     private func startShotLoop() {
@@ -204,26 +193,21 @@ public final class DemoCameraProvider: CameraProvider, PartialObjectSource {
                 let nanos = UInt64(max(0.5, interval) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: nanos)
                 guard let self, !Task.isCancelled else { return }
-                self.lock.lock()
-                let isConnected = self.connected
-                let count = self.shotCounter
-                self.lock.unlock()
-                guard isConnected else { return }
+                let snapshot = self.lock.withLock { (self.connected, self.shotCounter) }
+                guard snapshot.0 else { return }
                 let kind: MediaKind
-                switch count % 5 {
+                switch snapshot.1 % 5 {
                 case 0: kind = .video
                 case 1: kind = .raw
                 default: kind = .jpeg
                 }
-                _ = self.captureShot(kind: kind, rating: count % 7 == 0 ? 4 : 0)
+                _ = self.captureShot(kind: kind, rating: snapshot.1 % 7 == 0 ? 4 : 0)
             }
         }
     }
 
     private func ensureConnected() throws {
-        lock.lock()
-        let isConnected = connected
-        lock.unlock()
+        let isConnected = lock.withLock { connected }
         if !isConnected { throw R50Error.notConnected }
     }
 }

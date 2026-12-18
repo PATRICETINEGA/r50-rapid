@@ -20,33 +20,28 @@ extension UserDefaults: KeyValueStore {
 
 public final class InMemoryKeyValueStore: KeyValueStore {
     private var storage: [String: Any] = [:]
-    private let lock = NSLock()
+    private let lock = SyncLock()
 
     public init() {}
 
     public func data(forKey key: String) -> Data? {
-        lock.lock(); defer { lock.unlock() }
-        return storage[key] as? Data
+        lock.withLock { storage[key] as? Data }
     }
 
     public func string(forKey key: String) -> String? {
-        lock.lock(); defer { lock.unlock() }
-        return storage[key] as? String
+        lock.withLock { storage[key] as? String }
     }
 
     public func set(_ data: Data?, forKey key: String) {
-        lock.lock(); defer { lock.unlock() }
-        storage[key] = data
+        lock.withLock { storage[key] = data }
     }
 
     public func set(_ string: String?, forKey key: String) {
-        lock.lock(); defer { lock.unlock() }
-        storage[key] = string
+        lock.withLock { storage[key] = string }
     }
 
     public func removeObject(forKey key: String) {
-        lock.lock(); defer { lock.unlock() }
-        storage.removeValue(forKey: key)
+        lock.withLock { _ = storage.removeValue(forKey: key) }
     }
 }
 

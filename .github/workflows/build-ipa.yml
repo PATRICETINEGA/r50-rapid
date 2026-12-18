@@ -18,11 +18,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Generate premium app icon
+        run: python3 scripts/generate-icon.py
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
       - name: Generate Xcode project
         run: xcodegen generate
+
+      - name: Test R50Core
+        run: swift test --package-path Packages/R50Core
 
       - name: Build unsigned Release app
         run: |
@@ -35,6 +41,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
             build
 
       - name: Package IPA

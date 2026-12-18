@@ -196,6 +196,18 @@ public enum PTPIPFactory {
         return (transactionID, chunk)
     }
 
+    /// Returns the declared data-phase length, or `nil` when the camera reports the
+    /// PTP/IP unknown-length sentinel `0xFFFFFFFFFFFFFFFF`.
+    public static func parseStartDataLength(_ packet: PTPIPPacket) -> UInt64? {
+        guard packet.type == .startData, let length = ByteCodec.u64(packet.payload, 4) else {
+            return nil
+        }
+        if length == R50Defaults.unknownDataLength {
+            return nil
+        }
+        return length
+    }
+
     public static func probeResponse() -> PTPIPPacket {
         PTPIPPacket(type: .probeResponse)
     }
@@ -220,7 +232,7 @@ public struct OperationResponse: Equatable {
     public var parameters: [UInt32]
 }
 
-public final class PTPIPStreamBuffer {
+public final class PTPIPStreamBuffer: @unchecked Sendable {
     private var buffer = Data()
 
     public init() {}
@@ -241,6 +253,11 @@ public final class PTPIPStreamBuffer {
         guard buffer.count >= Int(length) else { return nil }
         let packetData = buffer.subdata(in: 0..<Int(length))
         buffer.removeSubrange(0..<Int(length))
+        let rawType = ByteCodec.u32(packetData, 4) ?? 0
+        if PTPIPPacketType(rawValue: rawType) == nil {
+            // Skip vendor packets we do not understand instead of dropping the session.
+            return try nextPacket()
+        }
         return try PTPIPPacket.decode(packetData)
     }
 }

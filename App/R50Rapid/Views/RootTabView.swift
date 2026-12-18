@@ -23,7 +23,7 @@ struct RootTabView: View {
                     Label("Settings", systemImage: "gearshape.fill")
                 }
         }
-        .accentColor(R50Theme.accent)
+        .tint(R50Theme.accent)
         .onAppear {
             session.applyIdleTimer()
         }

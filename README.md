@@ -6,13 +6,14 @@ Canon Camera Connect now requires a newer iOS than the iPhone X can run. R50 Rap
 
 ## What you get
 
-- Real-time **Auto-Pull**: new shots are detected with Canon `GetEvent` and downloaded as soon as they land on the card
-- Fast gallery with JPEG / CR3 / MP4 badges, star ratings, multi-select, and CR3 embedded JPEG previews
-- Chunked, resumable downloads that stream to disk (4K clips are never held entirely in RAM)
-- Original files saved into a Photos album (default **Canon R50**) with no recompression
+- Real-time **Auto-Pull**: new shots are detected with Canon `GetEvent` (`ObjectAddedEx`, `ObjectAddedEx64`, `RequestObjectTransfer`, and standard PTP `ObjectAdded`) and downloaded once
+- Fast gallery with JPEG / CR3 / MP4 badges, star ratings, multi-select, a swipeable lightbox, and CR3 embedded JPEG previews
+- Chunked, resumable downloads that stream to disk (4K clips over 4 GB use `GetPartialObject64` and are never held entirely in RAM)
+- PTP/IP sockets stay on Wi-Fi even when Cellular Data is on, so `192.168.1.2` is not routed through the cell modem
+- Original JPEG, CR3, and MP4/MOV files saved into a Photos album (default **Canon R50**) with no recompression
 - Demo R50 mode so you can try the UI before the camera is in hand
-- USB import tab for large clips over a Lightning-to-USB adapter
-- Dark, thumb-friendly layout sized for the iPhone X 5.8" OLED
+- USB import tab for large clips over a Lightning-to-USB-C cable
+- OLED dark layout sized for the iPhone X, plus a Diagnostics log with one-tap Copy
 
 ## 1. Download the IPA
 
@@ -64,7 +65,7 @@ R50 Rapid uses the camera’s **EOS Utility / PTP/IP** mode, not Camera Connect.
 1. On the R50, press **MENU**, open the yellow **Communication** tab, and choose **Connect to EOS Utility**.
 2. Choose **Add a device to connect to**.
 3. Note the SSID and password on the camera screen. For a direct link, stay in **Camera access point mode**.
-4. On the iPhone X, open **Settings → Wi-Fi** and join the R50 network. If iOS says the network has no internet, stay connected.
+4. On the iPhone X, open **Settings → Wi-Fi** and join the R50 network. Leave Cellular Data on. R50 Rapid pins the PTP/IP socket to Wi-Fi so iOS 16 does not send `192.168.1.2` over the cell modem. Airplane Mode is not required.
 5. Open **R50 Rapid**. Leave Demo R50 off. Tap **Connect** (SSDP discovery, last-known IP, or the default `192.168.1.2`).
 6. The first time, confirm the pairing prompt on the camera. The client name is `R50 Rapid iPhone X`. The app stores a 16-byte GUID so later reconnects skip pairing.
 7. Turn on **Real-Time Auto-Pull**. New JPEG, CR3, and MP4 files download into the Photos album.
@@ -88,13 +89,14 @@ On the Live tab, enable **Demo R50** and tap **Connect**. The in-process mock ca
 Requirements: Xcode 15+, XcodeGen, iOS 16 SDK.
 
 ```bash
+python3 scripts/generate-icon.py
 brew install xcodegen
 cd Packages/R50Core && swift test
 cd ../..
 ./scripts/build-ipa.sh
 ```
 
-The GitHub Actions workflow `.github/workflows/build-ipa.yml` runs on `macos-15`, generates the Xcode project with XcodeGen, builds an unsigned Release `.app`, and packages `Payload/R50Rapid.app` as `R50Rapid-unsigned.ipa`.
+`scripts/generate-icon.py` writes the 1024×1024 `AppIcon.png` with the Python standard library. The GitHub Actions workflow `.github/workflows/build-ipa.yml` runs that script before XcodeGen, then builds an unsigned Release `.app` with warnings as errors and packages `Payload/R50Rapid.app` as `R50Rapid-unsigned.ipa`.
 
 ## Project layout
 
@@ -104,4 +106,4 @@ The GitHub Actions workflow `.github/workflows/build-ipa.yml` runs on `macos-15`
 
 ## iPhone X notes
 
-The iPhone X has 3 GB of RAM. Thumbnail caches are capped, downloads stream to `.part` files, and CR3 previews are extracted from partial reads so RAW files show a sharp JPEG without pulling the whole CR3 first.
+The iPhone X has 3 GB of RAM. Thumbnails are downsampled with ImageIO, caches are cleared on a memory warning, downloads stream to `.part` files, and CR3 previews are extracted from partial reads so RAW files show a sharp JPEG without pulling the whole CR3 first. Settings includes a Diagnostics log of discovery, the handshake, transfer speeds, and camera error codes.

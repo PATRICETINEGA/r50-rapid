@@ -11,9 +11,34 @@ public struct ResumeRecord: Codable, Equatable {
     public var bytesReceived: UInt64
 }
 
+public enum DiskSpace {
+    public static func availableBytes(at url: URL) -> UInt64? {
+        let directory = url.hasDirectoryPath ? url : url.deletingLastPathComponent()
+        #if os(Linux)
+        return nil
+        #else
+        let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let important = values?.volumeAvailableCapacityForImportantUsage {
+            return UInt64(max(0, important))
+        }
+        if let capacity = values?.volumeAvailableCapacity {
+            return UInt64(max(0, capacity))
+        }
+        return nil
+        #endif
+    }
+
+    public static func ensureAvailable(needed: UInt64, at url: URL, reserve: UInt64 = 64 * 1024 * 1024) throws {
+        guard let available = availableBytes(at: url) else { return }
+        if available < needed + reserve {
+            throw R50Error.io("Not enough free space on this iPhone for a \(needed) byte file.")
+        }
+    }
+}
+
 public final class TransferEngine {
     public var chunkSize: UInt32
-    private let lock = NSLock()
+    private let lock = SyncLock()
     private var paused = false
     private var cancelled = false
     private var pauseWaiters: [CheckedContinuation<Void, Never>] = []
@@ -23,35 +48,35 @@ public final class TransferEngine {
     }
 
     public func pause() {
-        lock.lock()
-        paused = true
-        lock.unlock()
+        lock.withLock { paused = true }
     }
 
     public func resume() {
-        lock.lock()
-        paused = false
-        let waiters = pauseWaiters
-        pauseWaiters.removeAll()
-        lock.unlock()
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            paused = false
+            let waiters = pauseWaiters
+            pauseWaiters.removeAll()
+            return waiters
+        }
         waiters.forEach { $0.resume() }
     }
 
     public func cancel() {
-        lock.lock()
-        cancelled = true
-        paused = false
-        let waiters = pauseWaiters
-        pauseWaiters.removeAll()
-        lock.unlock()
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            cancelled = true
+            paused = false
+            let waiters = pauseWaiters
+            pauseWaiters.removeAll()
+            return waiters
+        }
         waiters.forEach { $0.resume() }
     }
 
     public func resetControlFlags() {
-        lock.lock()
-        paused = false
-        cancelled = false
-        lock.unlock()
+        lock.withLock {
+            paused = false
+            cancelled = false
+        }
     }
 
     /// Stream an object to `destination` using `.part` files. Never holds the whole object in RAM.
@@ -71,11 +96,13 @@ public final class TransferEngine {
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
         let partURL = destination.appendingPathExtension("part")
+        var offset = fileSize(at: partURL)
+        let remainingNeeded = totalBytes > offset ? totalBytes - offset : 0
+        try DiskSpace.ensureAvailable(needed: remainingNeeded, at: destination)
+
         if !fileManager.fileExists(atPath: partURL.path) {
             fileManager.createFile(atPath: partURL.path, contents: nil)
         }
-
-        var offset = fileSize(at: partURL)
         if offset > totalBytes {
             try fileManager.removeItem(at: partURL)
             fileManager.createFile(atPath: partURL.path, contents: nil)
@@ -86,73 +113,88 @@ public final class TransferEngine {
         defer { closeFile(handleWriter) }
         seekFile(handleWriter, offset: offset)
 
-        var windowStart = Date()
-        var windowBytes: UInt64 = 0
-        var lastSpeed: Double = 0
+        var lastSample = Date()
+        var lastOffset = offset
+        var ewma: Double = 0
 
-        while offset < totalBytes {
-            try await waitIfPaused()
-            try throwIfCancelled()
+        do {
+            while offset < totalBytes {
+                try await waitIfPaused()
+                try throwIfCancelled()
 
-            let remaining = totalBytes - offset
-            let request = UInt32(min(UInt64(chunkSize), remaining))
-            let chunk: Data
-            do {
-                chunk = try await source.readPartial(handle: handle, offset: offset, maxBytes: request)
-            } catch {
-                try persistResume(handle: handle, filename: filename, totalBytes: totalBytes, offset: offset, partURL: partURL)
-                throw error
+                let remaining = totalBytes - offset
+                let request = UInt32(min(UInt64(chunkSize), remaining))
+                let chunk: Data
+                do {
+                    chunk = try await source.readPartial(handle: handle, offset: offset, maxBytes: request)
+                } catch {
+                    try persistResume(handle: handle, filename: filename, totalBytes: totalBytes, offset: offset, partURL: partURL)
+                    throw error
+                }
+                if chunk.isEmpty {
+                    try persistResume(handle: handle, filename: filename, totalBytes: totalBytes, offset: offset, partURL: partURL)
+                    throw R50Error.io("Camera returned an empty chunk at offset \(offset)")
+                }
+
+                writeFile(handleWriter, chunk)
+                offset += UInt64(chunk.count)
+
+                let now = Date()
+                let elapsed = now.timeIntervalSince(lastSample)
+                if elapsed >= 0.2 {
+                    let instant = Double(offset - lastOffset) / elapsed
+                    ewma = ewma == 0 ? instant : (0.28 * instant) + (0.72 * ewma)
+                    lastSample = now
+                    lastOffset = offset
+                } else if ewma == 0, elapsed > 0 {
+                    ewma = Double(offset - lastOffset) / max(elapsed, 0.001)
+                }
+
+                let remainingBytes = totalBytes > offset ? totalBytes - offset : 0
+                let eta = ewma > 0 ? Double(remainingBytes) / ewma : nil
+                progress?(
+                    TransferProgress(
+                        handle: handle,
+                        filename: filename,
+                        bytesReceived: offset,
+                        totalBytes: totalBytes,
+                        bytesPerSecond: ewma,
+                        etaSeconds: eta
+                    )
+                )
             }
-            if chunk.isEmpty {
-                try persistResume(handle: handle, filename: filename, totalBytes: totalBytes, offset: offset, partURL: partURL)
-                throw R50Error.io("Camera returned an empty chunk at offset \(offset)")
+
+            syncFile(handleWriter)
+            closeFile(handleWriter)
+
+            let written = fileSize(at: partURL)
+            guard written == totalBytes else {
+                throw R50Error.io("Downloaded \(written) bytes but expected \(totalBytes)")
             }
 
-            writeFile(handleWriter, chunk)
-            offset += UInt64(chunk.count)
-            windowBytes += UInt64(chunk.count)
-
-            let elapsed = Date().timeIntervalSince(windowStart)
-            if elapsed >= 0.25 {
-                lastSpeed = Double(windowBytes) / elapsed
-                windowStart = Date()
-                windowBytes = 0
-            } else if lastSpeed == 0, elapsed > 0 {
-                lastSpeed = Double(windowBytes) / elapsed
+            if fileManager.fileExists(atPath: destination.path) {
+                try fileManager.removeItem(at: destination)
             }
-
-            let remainingBytes = totalBytes > offset ? totalBytes - offset : 0
-            let eta = lastSpeed > 0 ? Double(remainingBytes) / lastSpeed : nil
+            try fileManager.moveItem(at: partURL, to: destination)
+            try? fileManager.removeItem(at: resumeURL(for: partURL))
             progress?(
                 TransferProgress(
                     handle: handle,
                     filename: filename,
-                    bytesReceived: offset,
+                    bytesReceived: totalBytes,
                     totalBytes: totalBytes,
-                    bytesPerSecond: lastSpeed,
-                    etaSeconds: eta
+                    bytesPerSecond: ewma,
+                    etaSeconds: 0
                 )
             )
+            return destination
+        } catch {
+            if isCancelled {
+                try? fileManager.removeItem(at: partURL)
+                try? fileManager.removeItem(at: resumeURL(for: partURL))
+            }
+            throw error
         }
-
-        syncFile(handleWriter)
-
-        if fileManager.fileExists(atPath: destination.path) {
-            try fileManager.removeItem(at: destination)
-        }
-        try fileManager.moveItem(at: partURL, to: destination)
-        try? fileManager.removeItem(at: resumeURL(for: partURL))
-        progress?(
-            TransferProgress(
-                handle: handle,
-                filename: filename,
-                bytesReceived: totalBytes,
-                totalBytes: totalBytes,
-                bytesPerSecond: lastSpeed,
-                etaSeconds: 0
-            )
-        )
-        return destination
     }
 
     public static func resumeOffset(for destination: URL) -> UInt64 {
@@ -160,31 +202,43 @@ public final class TransferEngine {
         return fileSizeStatic(at: partURL)
     }
 
+    public static func cleanupOrphans(in directory: URL) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]) else {
+            return
+        }
+        let cutoff = Date().addingTimeInterval(-7 * 24 * 60 * 60)
+        for file in files where file.pathExtension == "part" || file.lastPathComponent.hasSuffix(".part.json") {
+            let date = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if date < cutoff {
+                try? fm.removeItem(at: file)
+            }
+        }
+    }
+
+    private var isCancelled: Bool {
+        lock.withLock { cancelled }
+    }
+
     private func waitIfPaused() async throws {
         while true {
-            lock.lock()
-            let isPaused = paused
-            let isCancelled = cancelled
-            lock.unlock()
-            if isCancelled { throw R50Error.cancelled }
-            if !isPaused { return }
+            let snapshot = lock.withLock { (paused, cancelled) }
+            if snapshot.1 { throw R50Error.cancelled }
+            if !snapshot.0 { return }
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                lock.lock()
-                if !paused {
-                    lock.unlock()
-                    continuation.resume()
-                } else {
+                let shouldResume: Bool = lock.withLock {
+                    if !paused { return true }
                     pauseWaiters.append(continuation)
-                    lock.unlock()
+                    return false
+                }
+                if shouldResume {
+                    continuation.resume()
                 }
             }
         }
     }
 
     private func throwIfCancelled() throws {
-        lock.lock()
-        let isCancelled = cancelled
-        lock.unlock()
         if isCancelled { throw R50Error.cancelled }
     }
 
@@ -206,11 +260,7 @@ public final class TransferEngine {
         #if os(Linux)
         handle.seek(toFileOffset: offset)
         #else
-        if #available(iOS 13.4, macOS 10.15.4, *) {
-            try? handle.seek(toOffset: offset)
-        } else {
-            handle.seek(toFileOffset: offset)
-        }
+        try? handle.seek(toOffset: offset)
         #endif
     }
 
@@ -218,11 +268,7 @@ public final class TransferEngine {
         #if os(Linux)
         handle.write(data)
         #else
-        if #available(iOS 13.4, macOS 10.15.4, *) {
-            try? handle.write(contentsOf: data)
-        } else {
-            handle.write(data)
-        }
+        try? handle.write(contentsOf: data)
         #endif
     }
 
@@ -230,11 +276,7 @@ public final class TransferEngine {
         #if os(Linux)
         handle.synchronizeFile()
         #else
-        if #available(iOS 13.4, macOS 10.15.4, *) {
-            try? handle.synchronize()
-        } else {
-            handle.synchronizeFile()
-        }
+        try? handle.synchronize()
         #endif
     }
 
@@ -242,11 +284,7 @@ public final class TransferEngine {
         #if os(Linux)
         handle.closeFile()
         #else
-        if #available(iOS 13.4, macOS 10.15.4, *) {
-            try? handle.close()
-        } else {
-            handle.closeFile()
-        }
+        try? handle.close()
         #endif
     }
 
@@ -269,17 +307,26 @@ public enum PartialObjectOpcode {
     }
 
     public static func fallbacks(for size: UInt64, offset: UInt64) -> [UInt16] {
-        if size > UInt64(UInt32.max) || offset > UInt64(UInt32.max) {
+        if offset > UInt64(UInt32.max) {
+            return [
+                PTPOperation.eosGetPartialObjectEx64.rawValue,
+                PTPOperation.eosGetPartialObject64.rawValue
+            ]
+        }
+        if size > UInt64(UInt32.max) {
             return [
                 PTPOperation.eosGetPartialObject64.rawValue,
                 PTPOperation.eosGetPartialObjectEx64.rawValue,
-                PTPOperation.eosGetPartialObjectEx.rawValue
+                PTPOperation.eosGetPartialObjectEx.rawValue,
+                PTPOperation.eosGetPartialObject.rawValue,
+                PTPOperation.getPartialObject.rawValue
             ]
         }
         return [
             PTPOperation.getPartialObject.rawValue,
             PTPOperation.eosGetPartialObject.rawValue,
-            PTPOperation.eosGetPartialObjectEx.rawValue
+            PTPOperation.eosGetPartialObjectEx.rawValue,
+            PTPOperation.eosGetPartialObject64.rawValue
         ]
     }
 

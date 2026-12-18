@@ -8,6 +8,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then
   exit 1
 fi
 
+python3 "$ROOT/scripts/generate-icon.py"
 xcodegen generate
 xcodebuild \
   -project R50Rapid.xcodeproj \

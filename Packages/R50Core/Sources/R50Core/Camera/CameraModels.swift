@@ -43,7 +43,7 @@ public enum AutoPullFilter: String, Equatable, Codable, CaseIterable, Identifiab
         case .videosOnly: return "Videos"
         case .jpegOnly: return "JPEG"
         case .rawOnly: return "CR3"
-        case .ratedOnly: return "Rated"
+        case .ratedOnly: return "Rated ★"
         }
     }
 
@@ -196,6 +196,22 @@ public enum TransferState: String, Equatable {
     case cancelled
 }
 
+public enum GallerySort: String, Equatable, CaseIterable, Identifiable {
+    case newest
+    case oldest
+    case largest
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .newest: return "Newest"
+        case .oldest: return "Oldest"
+        case .largest: return "Largest"
+        }
+    }
+}
+
 public struct TransferItem: Equatable, Identifiable {
     public var id: UInt32 { handle }
     public var handle: UInt32
@@ -204,6 +220,7 @@ public struct TransferItem: Equatable, Identifiable {
     public var totalBytes: UInt64
     public var bytesReceived: UInt64
     public var bytesPerSecond: Double
+    public var etaSeconds: Double?
     public var state: TransferState
     public var errorMessage: String?
     public var destinationPath: String?
@@ -215,6 +232,7 @@ public struct TransferItem: Equatable, Identifiable {
         totalBytes: UInt64,
         bytesReceived: UInt64 = 0,
         bytesPerSecond: Double = 0,
+        etaSeconds: Double? = nil,
         state: TransferState = .queued,
         errorMessage: String? = nil,
         destinationPath: String? = nil
@@ -225,6 +243,7 @@ public struct TransferItem: Equatable, Identifiable {
         self.totalBytes = totalBytes
         self.bytesReceived = bytesReceived
         self.bytesPerSecond = bytesPerSecond
+        self.etaSeconds = etaSeconds
         self.state = state
         self.errorMessage = errorMessage
         self.destinationPath = destinationPath

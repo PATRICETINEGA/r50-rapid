@@ -2,7 +2,7 @@ import Foundation
 
 /// Memory + disk LRU tuned for iPhone X (3 GB RAM). Defaults stay well under 32 MB of decoded thumbs.
 public final class ThumbnailCache {
-    private let lock = NSLock()
+    private let lock = SyncLock()
     private var memory: [UInt32: Data] = [:]
     private var order: [UInt32] = []
     private var memoryBytes = 0
@@ -24,13 +24,15 @@ public final class ThumbnailCache {
     }
 
     public func data(for handle: UInt32) -> Data? {
-        lock.lock()
-        if let data = memory[handle] {
-            touch(handle)
-            lock.unlock()
+        if let data = lock.withLock({ () -> Data? in
+            if let data = memory[handle] {
+                touch(handle)
+                return data
+            }
+            return nil
+        }) {
             return data
         }
-        lock.unlock()
         if let diskDirectory {
             let url = diskDirectory.appendingPathComponent("\(handle).thumb")
             if let data = try? Data(contentsOf: url) {
@@ -51,27 +53,35 @@ public final class ThumbnailCache {
     }
 
     public func removeAll() {
-        lock.lock()
-        memory.removeAll()
-        order.removeAll()
-        memoryBytes = 0
-        lock.unlock()
+        lock.withLock {
+            memory.removeAll()
+            order.removeAll()
+            memoryBytes = 0
+        }
         if let diskDirectory {
             try? FileManager.default.removeItem(at: diskDirectory)
             try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
         }
     }
 
-    private func storeMemory(handle: UInt32, data: Data) {
-        lock.lock()
-        if let existing = memory[handle] {
-            memoryBytes -= existing.count
+    public func clearMemory() {
+        lock.withLock {
+            memory.removeAll()
+            order.removeAll()
+            memoryBytes = 0
         }
-        memory[handle] = data
-        memoryBytes += data.count
-        touch(handle)
-        evictIfNeeded()
-        lock.unlock()
+    }
+
+    private func storeMemory(handle: UInt32, data: Data) {
+        lock.withLock {
+            if let existing = memory[handle] {
+                memoryBytes -= existing.count
+            }
+            memory[handle] = data
+            memoryBytes += data.count
+            touch(handle)
+            evictIfNeeded()
+        }
     }
 
     private func touch(_ handle: UInt32) {

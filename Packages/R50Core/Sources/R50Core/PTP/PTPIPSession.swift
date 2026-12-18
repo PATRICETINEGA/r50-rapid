@@ -3,27 +3,32 @@ import Foundation
 public struct PTPTransactionResult: Equatable {
     public var response: OperationResponse
     public var data: Data
+    public var declaredLength: UInt64?
 }
 
-/// Command + event channel PTP/IP session. Transport-agnostic so unit tests can run on Linux.
-public final class PTPIPSession {
+/// Command + event channel PTP/IP session. Actor isolation serializes every
+/// command-channel operation so KeepDeviceOn cannot collide with GetPartialObject.
+public actor PTPIPSession {
     public let command: PTPByteTransport
     public let event: PTPByteTransport
     public private(set) var handshake = HandshakeStateMachine()
     public private(set) var cameraName: String = ""
     public private(set) var connectionNumber: UInt32 = 0
+    public var timeout: TimeInterval
 
     private var commandBuffer = PTPIPStreamBuffer()
     private var eventBuffer = PTPIPStreamBuffer()
     private var transactionID: UInt32 = 0
-    private let lock = NSLock()
+    private var closed = false
 
-    public init(command: PTPByteTransport, event: PTPByteTransport) {
+    public init(command: PTPByteTransport, event: PTPByteTransport, timeout: TimeInterval = R50Defaults.commandTimeout) {
         self.command = command
         self.event = event
+        self.timeout = timeout
     }
 
     public func connect(guid: Data, friendlyName: String) async throws {
+        closed = false
         try await command.connect()
         let startActions = try handshake.start(guid: guid, friendlyName: friendlyName)
         try await perform(startActions)
@@ -60,6 +65,7 @@ public final class PTPIPSession {
     }
 
     public func close() {
+        closed = true
         command.close()
         event.close()
     }
@@ -87,12 +93,27 @@ public final class PTPIPSession {
     }
 
     public func getObjectInfo(handle: UInt32) async throws -> PTPObjectInfo {
+        let resolved = try await getObjectInfoResolved(handle: handle)
+        return resolved.info
+    }
+
+    public func getObjectInfoResolved(handle: UInt32) async throws -> (info: PTPObjectInfo, size: UInt64) {
         do {
             let result = try await runDataIn(opcode: PTPOperation.getObjectInfo.rawValue, parameters: [handle])
-            return try PTPObjectInfo.parse(result.data)
+            let info = try PTPObjectInfo.parse(result.data)
+            if info.compressedSize != UInt32.max {
+                return (info, UInt64(info.compressedSize))
+            }
+        } catch {
+            // Fall through to the Canon-specific info opcodes.
+        }
+        do {
+            let result = try await runDataIn(opcode: PTPOperation.eosGetObjectInfo64.rawValue, parameters: [handle])
+            return try PTPObjectInfo.parse64(result.data)
         } catch {
             let result = try await runDataIn(opcode: PTPOperation.eosGetObjectInfo.rawValue, parameters: [handle])
-            return try PTPObjectInfo.parse(result.data)
+            let info = try PTPObjectInfo.parse(result.data)
+            return (info, UInt64(info.compressedSize))
         }
     }
 
@@ -189,11 +210,12 @@ public final class PTPIPSession {
 
         var collected = Data()
         var response: OperationResponse?
+        var declaredLength: UInt64?
         while response == nil {
             let packet = try await readPacket(from: command, buffer: commandBuffer)
             switch packet.type {
             case .startData:
-                continue
+                declaredLength = PTPIPFactory.parseStartDataLength(packet)
             case .data, .endData:
                 let parsed = try PTPIPFactory.parseDataPayload(packet)
                 collected.append(parsed.1)
@@ -203,20 +225,19 @@ public final class PTPIPSession {
                     throw R50Error.operationFailed(code: parsed.code)
                 }
                 response = parsed
+            case .cancelTransaction:
+                throw R50Error.cancelled
             default:
                 continue
             }
         }
-        return PTPTransactionResult(response: response!, data: collected)
+        return PTPTransactionResult(response: response!, data: collected, declaredLength: declaredLength)
     }
 
     private func nextTransactionID() -> UInt32 {
-        lock.lock()
         transactionID += 1
         if transactionID == 0 { transactionID = 1 }
-        let value = transactionID
-        lock.unlock()
-        return value
+        return transactionID
     }
 
     private func perform(_ actions: [HandshakeAction]) async throws {
@@ -225,7 +246,6 @@ public final class PTPIPSession {
             case .sendOnCommand(let data):
                 try await command.send(data)
             case .sendOnEvent(let data):
-                // Event channel may not be connected yet during command ack handling.
                 try? await event.send(data)
             case .openEventChannel:
                 break
@@ -236,21 +256,44 @@ public final class PTPIPSession {
     }
 
     private func readPacket(from transport: PTPByteTransport, buffer: PTPIPStreamBuffer) async throws -> PTPIPPacket {
+        let deadline = Date().addingTimeInterval(timeout)
         while true {
+            if closed { throw R50Error.notConnected }
+            if Date() > deadline { throw R50Error.timeout }
             if let packet = try buffer.nextPacket() {
                 return packet
             }
-            let chunk = try await transport.receive(maxLength: 64 * 1024)
+            let remaining = max(0.2, deadline.timeIntervalSinceNow)
+            let chunk = try await receive(from: transport, timeout: remaining)
             if chunk.isEmpty {
                 throw R50Error.notConnected
             }
             buffer.append(chunk)
         }
     }
-}
 
-extension PTPIPSession: PartialObjectSource {
-    public func readPartial(handle: UInt32, offset: UInt64, maxBytes: UInt32) async throws -> Data {
-        try await getPartialObject(handle: handle, offset: offset, maxBytes: maxBytes, objectSize: UInt64(UInt32.max))
+    private func receive(from transport: PTPByteTransport, timeout: TimeInterval) async throws -> Data {
+        try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask {
+                try await transport.receive(maxLength: 64 * 1024)
+            }
+            group.addTask {
+                let nanos = UInt64(max(0.2, timeout) * 1_000_000_000)
+                try await Task.sleep(nanoseconds: nanos)
+                throw R50Error.timeout
+            }
+            do {
+                guard let result = try await group.next() else {
+                    throw R50Error.timeout
+                }
+                group.cancelAll()
+                return result
+            } catch {
+                // Closing unblocks transports whose receive() ignores task cancellation.
+                transport.close()
+                group.cancelAll()
+                throw error
+            }
+        }
     }
 }

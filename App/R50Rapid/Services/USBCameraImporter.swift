@@ -5,19 +5,22 @@ import R50Core
 
 @MainActor
 final class USBCameraImporter: NSObject, ObservableObject {
-    @Published var statusText = "Plug the R50 into the iPhone with a Lightning camera adapter."
+    @Published var statusText = "Plug in your Canon R50 via a Lightning-to-USB-C camera cable like the Anker 514 and set USB Connection App to Photo Import."
     @Published var cameraName: String?
     @Published var items: [USBMediaItem] = []
     @Published var isImporting = false
     @Published var progressText = ""
+    @Published var progressFraction: Double = 0
     @Published var lastError: String?
 
     private let browser = ICDeviceBrowser()
     private var camera: ICCameraDevice?
     private var albumName: String
+    private let diagnostics: DiagnosticsLog?
 
-    init(albumName: String) {
+    init(albumName: String, diagnostics: DiagnosticsLog? = nil) {
         self.albumName = albumName
+        self.diagnostics = diagnostics
         super.init()
         browser.delegate = self
     }
@@ -29,12 +32,20 @@ final class USBCameraImporter: NSObject, ObservableObject {
     func start() {
         browser.start()
         statusText = "Looking for a USB camera…"
+        diagnostics?.record("USB browser started")
     }
 
     func stop() {
         browser.stop()
         camera?.requestCloseSession()
         camera = nil
+        items = []
+        cameraName = nil
+        isImporting = false
+        progressText = ""
+        progressFraction = 0
+        statusText = "Plug in your Canon R50 via a Lightning-to-USB-C camera cable like the Anker 514 and set USB Connection App to Photo Import."
+        diagnostics?.record("USB browser stopped")
     }
 
     func refresh() {
@@ -46,17 +57,31 @@ final class USBCameraImporter: NSObject, ObservableObject {
         guard let camera else { return }
         isImporting = true
         defer { isImporting = false }
-        for item in selected {
-            progressText = "Importing \(item.filename)…"
+        var imported = 0
+        for (index, item) in selected.enumerated() {
+            progressText = "Importing \(item.filename) (\(index + 1)/\(selected.count))…"
+            progressFraction = Double(index) / Double(max(selected.count, 1))
             do {
+                try DiskSpace.ensureAvailable(needed: item.size, at: FileManager.default.temporaryDirectory)
                 let url = try await download(item.file, from: camera)
+                let written = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+                if item.size > 0, written > 0, written != item.size {
+                    throw R50Error.io("USB copy of \(item.filename) was incomplete")
+                }
                 let kind = CameraObject.detectKind(filename: item.filename, formatCode: 0)
                 try await PhotosSaver.save(fileURL: url, kind: kind, albumName: albumName)
+                imported += 1
+                diagnostics?.record("USB imported \(item.filename)")
             } catch {
                 lastError = error.localizedDescription
+                diagnostics?.record("USB import failed \(item.filename): \(error.localizedDescription)")
             }
         }
-        progressText = "USB import finished"
+        progressFraction = 1
+        progressText = imported == selected.count ? "USB import finished" : "Imported \(imported) of \(selected.count)"
+        if imported > 0 {
+            R50Haptics.saved()
+        }
     }
 
     private func reloadItems(from camera: ICCameraDevice) {
@@ -72,7 +97,11 @@ final class USBCameraImporter: NSObject, ObservableObject {
                 file: cameraFile
             )
         }
-        statusText = items.isEmpty ? "Camera opened. No files found yet." : "\(items.count) files on the camera"
+        if items.isEmpty {
+            statusText = "Camera opened. Waiting for files… Set USB Connection App to Photo Import if the card looks empty."
+        } else {
+            statusText = "\(items.count) files on the camera"
+        }
     }
 
     private func download(_ file: ICCameraFile, from camera: ICCameraDevice) async throws -> URL {
@@ -87,6 +116,13 @@ final class USBCameraImporter: NSObject, ObservableObject {
             USBDownloadDelegate.shared.continuation = continuation
             USBDownloadDelegate.shared.folder = folder
             USBDownloadDelegate.shared.filename = file.name ?? "capture.bin"
+            USBDownloadDelegate.shared.onProgress = { [weak self] downloaded, total in
+                Task { @MainActor in
+                    guard let self, total > 0 else { return }
+                    self.progressFraction = Double(downloaded) / Double(total)
+                    self.progressText = String(format: "Importing %@  %.1f / %.1f MB", file.name ?? "file", Double(downloaded) / 1_048_576, Double(total) / 1_048_576)
+                }
+            }
             camera.requestDownloadFile(
                 file,
                 options: options,
@@ -110,8 +146,11 @@ final class USBDownloadDelegate: NSObject, ICCameraDeviceDownloadDelegate {
     var continuation: CheckedContinuation<URL, Error>?
     var folder: URL?
     var filename: String = "capture.bin"
+    var onProgress: ((Int64, Int64) -> Void)?
 
-    func didReceiveDownloadProgress(for file: ICCameraFile, downloadedBytes: Int64, maxBytes: Int64) {}
+    func didReceiveDownloadProgress(for file: ICCameraFile, downloadedBytes: Int64, maxBytes: Int64) {
+        onProgress?(downloadedBytes, maxBytes)
+    }
 
     @objc func didDownloadFile(_ file: ICCameraFile, error: Error?, options: [String: Any], contextInfo: UnsafeMutableRawPointer?) {
         if let error {
@@ -135,6 +174,7 @@ extension USBCameraImporter: ICDeviceBrowserDelegate {
             camera.delegate = self
             camera.requestOpenSession()
             self.statusText = "Opening \(camera.name ?? "camera")…"
+            self.diagnostics?.record("USB camera attached: \(camera.name ?? "camera")")
         }
     }
 
@@ -144,7 +184,8 @@ extension USBCameraImporter: ICDeviceBrowserDelegate {
                 self.camera = nil
                 self.cameraName = nil
                 self.items = []
-                self.statusText = "USB camera disconnected"
+                self.statusText = "USB camera disconnected. Plug in your Canon R50 via a Lightning-to-USB-C camera cable like the Anker 514 and set USB Connection App to Photo Import."
+                self.diagnostics?.record("USB camera removed")
             }
         }
     }

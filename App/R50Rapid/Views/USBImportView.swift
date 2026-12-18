@@ -10,12 +10,18 @@ struct USBImportView: View {
         NavigationView {
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(usb.cameraName ?? "No USB camera")
-                        .font(.headline)
+                    HStack {
+                        Text(usb.cameraName ?? "Waiting for a cable")
+                            .font(.headline)
+                        Spacer()
+                        if usb.cameraName != nil {
+                            Circle().fill(R50Theme.good).frame(width: 8, height: 8)
+                        }
+                    }
                     Text(usb.statusText)
                         .font(.subheadline)
                         .foregroundColor(R50Theme.textSecondary)
-                    Text("Use a Lightning to USB Camera Adapter or a powered Lightning-to-USB-C cable. Large 4K clips copy over USB 2.0 straight into the \(settings.albumName) album.")
+                    Text("Plug in your Canon R50 via a Lightning-to-USB-C camera cable like the Anker 514 and set USB Connection App to Photo Import.")
                         .font(.caption)
                         .foregroundColor(R50Theme.textSecondary)
                     if let error = usb.lastError {
@@ -23,9 +29,11 @@ struct USBImportView: View {
                             .font(.footnote)
                             .foregroundColor(R50Theme.warn)
                     }
-                    if !usb.progressText.isEmpty {
+                    if usb.isImporting || !usb.progressText.isEmpty {
+                        ProgressView(value: usb.progressFraction)
+                            .tint(R50Theme.accent)
                         Text(usb.progressText)
-                            .font(.footnote)
+                            .font(.system(.footnote, design: .monospaced))
                             .foregroundColor(R50Theme.good)
                     }
                 }
@@ -35,9 +43,19 @@ struct USBImportView: View {
 
                 if usb.items.isEmpty {
                     Spacer()
-                    Text("Waiting for files…")
-                        .foregroundColor(R50Theme.textSecondary)
-                        .frame(maxWidth: .infinity)
+                    VStack(spacing: 8) {
+                        Image(systemName: "cable.connector")
+                            .font(.system(size: 32))
+                            .foregroundColor(R50Theme.textSecondary)
+                        Text("Waiting for the R50")
+                            .font(.headline)
+                        Text("No files yet. Keep the camera on and the USB Connection App set to Photo Import.")
+                            .font(.subheadline)
+                            .multilineTextAlignment(.center)
+                            .foregroundColor(R50Theme.textSecondary)
+                            .padding(.horizontal, 32)
+                    }
+                    .frame(maxWidth: .infinity)
                     Spacer()
                 } else {
                     List(usb.items) { item in
@@ -49,7 +67,7 @@ struct USBImportView: View {
                                     Text(item.filename)
                                         .foregroundColor(.white)
                                     Text(String(format: "%.1f MB", Double(item.size) / 1_048_576))
-                                        .font(.caption)
+                                        .font(.system(.caption, design: .monospaced))
                                         .foregroundColor(R50Theme.textSecondary)
                                 }
                                 Spacer()
@@ -62,11 +80,11 @@ struct USBImportView: View {
                 }
 
                 Button(action: importSelected) {
-                    Text(usb.isImporting ? "Importing…" : "Import selected to Photos")
+                    Text(usb.isImporting ? "Importing…" : "Import selected to \(settings.albumName)")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
-                        .background(selected.isEmpty ? R50Theme.chip : R50Theme.accent)
+                        .background(selected.isEmpty ? R50Theme.control : R50Theme.accent)
                         .foregroundColor(.white)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
@@ -102,6 +120,7 @@ struct USBImportView: View {
 
     private func importSelected() {
         let items = usb.items.filter { selected.contains($0.id) }
+        R50Haptics.batch()
         Task {
             await usb.importItems(items)
             selected.removeAll()

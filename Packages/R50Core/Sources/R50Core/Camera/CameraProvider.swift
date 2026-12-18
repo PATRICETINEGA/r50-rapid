@@ -16,31 +16,44 @@ public protocol CameraProvider: AnyObject {
     func resumeDownload()
     func cancelDownload()
     func pollNewObjects() async throws -> [CameraObject]
+    func markSaved(_ handle: UInt32)
+    func markSaveFailed(_ handle: UInt32)
+}
+
+extension CameraProvider {
+    public func markSaved(_ handle: UInt32) {}
+    public func markSaveFailed(_ handle: UInt32) {}
 }
 
 public final class PTPCameraClient: CameraProvider, PartialObjectSource {
     public let displayName: String
     private let session: PTPIPSession
     private let engine: TransferEngine
+    private let lock = SyncLock()
     private var knownHandles = Set<UInt32>()
     private var objectCache: [UInt32: CameraObject] = [:]
+    public let ledger: HandleLedger
     public var chunkSize: UInt32 {
         get { engine.chunkSize }
         set { engine.chunkSize = max(16 * 1024, newValue) }
     }
 
-    public init(session: PTPIPSession, displayName: String = "Canon EOS R50", chunkSize: UInt32 = R50Defaults.defaultChunkSize) {
+    public init(
+        session: PTPIPSession,
+        displayName: String = "Canon EOS R50",
+        chunkSize: UInt32 = R50Defaults.defaultChunkSize,
+        ledger: HandleLedger = HandleLedger()
+    ) {
         self.session = session
         self.displayName = displayName
         self.engine = TransferEngine(chunkSize: chunkSize)
+        self.ledger = ledger
     }
 
-    public func connect() async throws {
-        // Handshake is performed by the session owner before wrapping in this client.
-    }
+    public func connect() async throws {}
 
     public func disconnect() async {
-        session.close()
+        await session.close()
     }
 
     public func listObjects() async throws -> [CameraObject] {
@@ -49,20 +62,21 @@ public final class PTPCameraClient: CameraProvider, PartialObjectSource {
         for storage in storages {
             let handles = try await session.getObjectHandles(storageID: storage)
             for handle in handles {
-                if let cached = objectCache[handle] {
+                if let cached = lock.withLock({ objectCache[handle] }) {
                     objects.append(cached)
                     continue
                 }
-                let info = try await session.getObjectInfo(handle: handle)
-                if info.objectFormat == PTPObjectFormat.association.rawValue {
+                let resolved = try await session.getObjectInfoResolved(handle: handle)
+                if resolved.info.objectFormat == PTPObjectFormat.association.rawValue {
                     continue
                 }
-                let object = CameraObject.from(info: info, handle: handle)
-                objectCache[handle] = object
+                var object = CameraObject.from(info: resolved.info, handle: handle)
+                object.size = resolved.size
+                lock.withLock { objectCache[handle] = object }
                 objects.append(object)
             }
         }
-        knownHandles = Set(objects.map(\.handle))
+        lock.withLock { knownHandles = Set(objects.map(\.handle)) }
         return objects.sorted { ($0.capturedAt ?? .distantPast) > ($1.capturedAt ?? .distantPast) }
     }
 
@@ -85,7 +99,6 @@ public final class PTPCameraClient: CameraProvider, PartialObjectSource {
             return prefix
         }
         if object.kind == .raw {
-            // CR3 previews live near the start of the file (moov/THMB + PRVW uuid).
             let prefixSize = UInt32(min(object.size, 2 * 1024 * 1024))
             let prefix = try await session.getPartialObject(
                 handle: object.handle,
@@ -105,16 +118,30 @@ public final class PTPCameraClient: CameraProvider, PartialObjectSource {
         to destination: URL,
         progress: @escaping (TransferProgress) -> Void
     ) async throws -> URL {
-        let url = try await engine.download(
-            handle: object.handle,
-            filename: object.filename,
-            totalBytes: object.size,
-            destination: destination,
-            source: self,
-            progress: progress
-        )
-        await session.transferComplete(handle: object.handle)
-        return url
+        ledger.markInFlight(object.handle)
+        do {
+            let url = try await engine.download(
+                handle: object.handle,
+                filename: object.filename,
+                totalBytes: object.size,
+                destination: destination,
+                source: self,
+                progress: progress
+            )
+            await session.transferComplete(handle: object.handle)
+            return url
+        } catch {
+            ledger.markFailed(object.handle)
+            throw error
+        }
+    }
+
+    public func markSaved(_ handle: UInt32) {
+        ledger.markDownloaded(handle)
+    }
+
+    public func markSaveFailed(_ handle: UInt32) {
+        ledger.markFailed(handle)
     }
 
     public func pauseDownload() { engine.pause() }
@@ -122,13 +149,15 @@ public final class PTPCameraClient: CameraProvider, PartialObjectSource {
     public func cancelDownload() { engine.cancel() }
 
     public func pollNewObjects() async throws -> [CameraObject] {
-        try await session.keepDeviceOn()
+        // Heartbeat is serialized by the session actor with GetEvent / GetPartialObject.
+        try? await session.keepDeviceOn()
         let events = try await session.getEvent()
         var added: [CameraObject] = []
         for event in events where event.isNewObject {
             guard let handle = event.objectHandle else { continue }
-            if knownHandles.contains(handle) { continue }
-            let object: CameraObject
+            let alreadyKnown = lock.withLock { knownHandles.contains(handle) }
+            if alreadyKnown || ledger.contains(handle) { continue }
+            var object: CameraObject
             if let filename = event.filename, !filename.isEmpty {
                 let format = event.objectFormat ?? 0
                 object = CameraObject(
@@ -143,18 +172,21 @@ public final class PTPCameraClient: CameraProvider, PartialObjectSource {
                     isFourK: (event.compressedSize ?? 0) > 400_000_000
                 )
             } else {
-                let info = try await session.getObjectInfo(handle: handle)
-                object = CameraObject.from(info: info, handle: handle, rating: event.rating ?? 0)
+                let resolved = try await session.getObjectInfoResolved(handle: handle)
+                object = CameraObject.from(info: resolved.info, handle: handle, rating: event.rating ?? 0)
+                object.size = event.compressedSize ?? resolved.size
             }
-            knownHandles.insert(handle)
-            objectCache[handle] = object
+            lock.withLock {
+                knownHandles.insert(handle)
+                objectCache[handle] = object
+            }
             added.append(object)
         }
         return added
     }
 
     public func readPartial(handle: UInt32, offset: UInt64, maxBytes: UInt32) async throws -> Data {
-        let size = objectCache[handle]?.size ?? UInt64(UInt32.max)
+        let size = lock.withLock { objectCache[handle]?.size } ?? UInt64(UInt32.max)
         return try await session.getPartialObject(handle: handle, offset: offset, maxBytes: maxBytes, objectSize: size)
     }
 }

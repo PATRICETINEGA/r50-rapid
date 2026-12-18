@@ -3,44 +3,31 @@ import Darwin
 import Network
 import R50Core
 
-final class NWConnectionTransport: PTPByteTransport {
-    private let connection: NWConnection
+final class NWConnectionTransport: PTPByteTransport, @unchecked Sendable {
+    private let host: String
+    private let port: UInt16
     private let queue = DispatchQueue(label: "r50rapid.ptp.transport")
-    private var started = false
+    private var connection: NWConnection
+    private var usedFallback = false
+    private(set) var boundToWiFi = false
 
     init(host: String, port: UInt16) {
-        let nwHost = NWEndpoint.Host(host)
-        let nwPort = NWEndpoint.Port(rawValue: port) ?? 15740
-        let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
-        self.connection = NWConnection(host: nwHost, port: nwPort, using: parameters)
+        self.host = host
+        self.port = port
+        self.connection = Self.makeConnection(host: host, port: port, requireWiFi: true)
     }
 
     func connect() async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let lock = NSLock()
-            var resumed = false
-            func finish(_ result: Result<Void, Error>) {
-                lock.lock()
-                defer { lock.unlock() }
-                guard !resumed else { return }
-                resumed = true
-                continuation.resume(with: result)
-            }
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    finish(.success(()))
-                case .failed(let error):
-                    finish(.failure(error))
-                case .cancelled:
-                    finish(.failure(R50Error.notConnected))
-                default:
-                    break
-                }
-            }
-            connection.start(queue: queue)
-            started = true
+        do {
+            try await connectOnce(timeout: 8)
+            boundToWiFi = true
+        } catch {
+            guard !usedFallback else { throw error }
+            usedFallback = true
+            connection.cancel()
+            connection = Self.makeConnection(host: host, port: port, requireWiFi: false)
+            try await connectOnce(timeout: 8)
+            boundToWiFi = true
         }
     }
 
@@ -78,6 +65,52 @@ final class NWConnectionTransport: PTPByteTransport {
 
     func close() {
         connection.cancel()
+    }
+
+    private func connectOnce(timeout: TimeInterval) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let lock = SyncLock()
+            var resumed = false
+            func finish(_ result: Result<Void, Error>) {
+                let shouldResume: Bool = lock.withLock {
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+                guard shouldResume else { return }
+                continuation.resume(with: result)
+            }
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    finish(.success(()))
+                case .failed(let error):
+                    finish(.failure(error))
+                case .cancelled:
+                    finish(.failure(R50Error.notConnected))
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                finish(.failure(R50Error.timeout))
+                self?.connection.cancel()
+            }
+        }
+    }
+
+    private static func makeConnection(host: String, port: UInt16, requireWiFi: Bool) -> NWConnection {
+        let nwHost = NWEndpoint.Host(host)
+        let nwPort = NWEndpoint.Port(rawValue: port) ?? 15740
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        // The R50 access point has no internet. Keep PTP/IP on Wi-Fi even if Cellular Data is on.
+        parameters.prohibitedInterfaceTypes = [.cellular]
+        if requireWiFi {
+            parameters.requiredInterfaceType = .wifi
+        }
+        return NWConnection(host: nwHost, port: nwPort, using: parameters)
     }
 }
 
