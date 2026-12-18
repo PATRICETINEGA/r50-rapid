@@ -106,7 +106,7 @@ final class USBCameraImporter: NSObject, ObservableObject {
 
     private func download(_ file: ICCameraFile, from camera: ICCameraDevice) async throws -> URL {
         let displayName = file.name ?? "capture.bin"
-        try await withCheckedThrowingContinuation { continuation in
+        return try await withCheckedThrowingContinuation { continuation in
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("r50-usb", isDirectory: true)
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let options: [ICDownloadOption: Any] = [

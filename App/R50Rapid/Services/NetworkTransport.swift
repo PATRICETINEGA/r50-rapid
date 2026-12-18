@@ -33,7 +33,7 @@ final class NWConnectionTransport: PTPByteTransport, @unchecked Sendable {
 
     func send(_ data: Data) async throws {
         let connection = self.connection
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let gate = OnceContinuation(continuation)
             connection.send(content: data, completion: .contentProcessed { error in
                 if let error {
@@ -47,7 +47,7 @@ final class NWConnectionTransport: PTPByteTransport, @unchecked Sendable {
 
     func receive(maxLength: Int) async throws -> Data {
         let connection = self.connection
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
             let gate = OnceContinuation(continuation)
             connection.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { content, _, isComplete, error in
                 if let error {
@@ -73,7 +73,7 @@ final class NWConnectionTransport: PTPByteTransport, @unchecked Sendable {
 
     private func connectOnce(timeout: TimeInterval) async throws {
         let connection = self.connection
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let gate = OnceContinuation(continuation)
             @Sendable func finish(_ result: Result<Void, Error>) {
                 gate.resume(with: result)
@@ -152,7 +152,7 @@ private final class OnceValue<Success>: @unchecked Sendable {
 
 enum SSDPDiscovery {
     static func search(timeout: TimeInterval = 2.0) async -> [SSDPDiscoveryResult] {
-        await withCheckedContinuation { continuation in
+        return await withCheckedContinuation { continuation in
             let gate = OnceValue(continuation)
             DispatchQueue.global(qos: .userInitiated).async {
                 gate.resume(returning: searchBlocking(timeout: timeout))
